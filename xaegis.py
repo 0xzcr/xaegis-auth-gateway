@@ -1,5 +1,6 @@
 import os
-import random
+import secrets
+import time
 import string
 import asyncio
 import discord
@@ -32,11 +33,28 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 #dict for pending verification users
 pending_verification = {}
 
+# a 6-digit code has a million values: cap the guesses and the lifetime so it can't be brute-forced
+MAX_ATTEMPTS = 5
+CODE_TTL_SECONDS = 10 * 60
+
 def generate_code(length: int = 6) -> str:
+    # secrets, not random: verification codes must be unpredictable
     digits = []
     for _ in range(length):
-        digits.append(str(random.randint(0, 9)))
+        digits.append(secrets.choice("0123456789"))
     return "".join(digits)
+
+
+def check_code(entry: dict, content: str, now: float) -> str:
+    """Return 'ok', 'wrong', 'expired' or 'locked' for a code attempt, counting the attempt."""
+    if now - entry["sent_at"] > CODE_TTL_SECONDS:
+        return "expired"
+    if secrets.compare_digest(content, entry["code"]):
+        return "ok"
+    entry["attempts"] += 1
+    if entry["attempts"] >= MAX_ATTEMPTS:
+        return "locked"
+    return "wrong"
 
 def send_verification_email(email: str, code: str):
     msg = EmailMessage()
@@ -113,14 +131,22 @@ async def on_message(message):
             await user.send("I couldn't send the verification email. Please try again later.")
             return
 
-        pending_verification[user.id] = {"code": code, "email": content}
+        pending_verification[user.id] = {"code": code, "email": content, "sent_at": time.time(), "attempts": 0}
         await user.send(f"I’ve sent a verification code to `{content}`. Reply here with the code.")
         return
 
     #validate and assign code
-    expected = pending_verification[user.id]["code"]
-    if content != expected:
-        await user.send("Incorrect code. Please try again (or run `!verify` again to restart).")
+    result = check_code(pending_verification[user.id], content, time.time())
+    if result == "expired":
+        pending_verification.pop(user.id, None)
+        await user.send("That code has expired. Send your email address again to get a new one.")
+        return
+    if result == "locked":
+        pending_verification.pop(user.id, None)
+        await user.send("Too many incorrect codes. Send your email address again to get a new one.")
+        return
+    if result == "wrong":
+        await user.send("Incorrect code. Please try again.")
         return
 
     guild = bot.get_guild(guild_id) if guild_id else None
